@@ -1,0 +1,208 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<title>통통 러너</title>
+<style>
+  html, body { margin:0; padding:0; height:100%; background:#1b1035; overflow:hidden;
+    font-family: -apple-system, "Apple SD Gothic Neo", "Malgun Gothic", sans-serif; touch-action: manipulation; }
+  canvas { display:block; width:100vw; height:100vh; }
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<script>
+const cv = document.getElementById('c');
+const ctx = cv.getContext('2d');
+let W, H, GROUND;
+function resize(){
+  W = cv.width = window.innerWidth * devicePixelRatio;
+  H = cv.height = window.innerHeight * devicePixelRatio;
+  GROUND = H * 0.78;
+}
+window.addEventListener('resize', resize); resize();
+
+const S = () => Math.min(W, H) / 14; // 기본 크기 단위
+let state = 'ready'; // ready, play, over
+let player, obstacles, particles, stars, speed, dist, score, best = 0, holding = false, nextGap, hue;
+
+try { best = +localStorage.getItem('tongtong_best') || 0; } catch(e) {}
+
+function reset(){
+  const s = S();
+  player = { x: W*0.2, y: GROUND - s*0.5, r: s*0.5, vy: 0, onGround: true, spin: 0 };
+  obstacles = []; particles = [];
+  speed = W / 160; dist = 0; score = 0; nextGap = W * 0.6; hue = 270;
+  stars = Array.from({length: 40}, () => ({ x: Math.random()*W, y: Math.random()*GROUND*0.9, z: Math.random()*0.8+0.2 }));
+}
+reset();
+
+function jump(){
+  if (state === 'ready') { state = 'play'; }
+  if (state === 'over') { reset(); state = 'play'; return; }
+  if (player.onGround) {
+    player.vy = -S() * 0.42;
+    player.onGround = false;
+    for (let i=0;i<8;i++) particles.push({ x: player.x, y: player.y + player.r, vx: (Math.random()-0.5)*S()*0.1, vy: -Math.random()*S()*0.08, life: 25 });
+  }
+}
+function press(e){ e.preventDefault(); holding = true; jump(); }
+function release(){ holding = false; }
+window.addEventListener('keydown', e => { if (e.code==='Space'||e.code==='ArrowUp'||e.code==='Enter') { if(!e.repeat) press(e); else holding = true; } });
+window.addEventListener('keyup', release);
+cv.addEventListener('pointerdown', press);
+window.addEventListener('pointerup', release);
+
+function spawn(){
+  const s = S();
+  const r = Math.random();
+  const level = Math.min(score / 300, 1);
+  if (r < 0.45) {
+    const n = 1 + Math.floor(Math.random() * (1 + level*2));
+    for (let i=0;i<n;i++) obstacles.push({ type:'spike', x: W + i*s*0.9, w: s*0.9, h: s*0.9 });
+  } else if (r < 0.75) {
+    const h = s * (0.8 + Math.random()*0.8);
+    obstacles.push({ type:'block', x: W, w: s*1.1, h });
+  } else {
+    obstacles.push({ type:'block', x: W, w: s*2.2, h: s*0.9 });
+    obstacles.push({ type:'spike', x: W + s*2.2 + s*1.6, w: s*0.9, h: s*0.9 });
+  }
+  nextGap = W * (0.35 + Math.random()*0.35) * (1 - level*0.3) + speed*20;
+}
+
+function hitSpike(o){
+  // 삼각형을 단순화한 판정: 아래쪽 넓고 위쪽 좁게
+  const px = player.x, py = player.y, pr = player.r*0.75;
+  const cx = o.x + o.w/2;
+  const topY = GROUND - o.h;
+  if (px + pr < o.x || px - pr > o.x + o.w) return false;
+  if (py + pr < topY) return false;
+  const t = Math.max(0, Math.min(1, ((py + pr) - topY) / o.h));
+  const halfW = (o.w/2) * t;
+  return Math.abs(px - cx) < halfW + pr*0.6;
+}
+
+function update(){
+  const s = S();
+  if (state === 'play') {
+    speed += W * 0.0000025;
+    dist += speed; score = Math.floor(dist / s);
+    hue = (270 + score * 0.3) % 360;
+
+    player.vy += s * 0.022;
+    player.y += player.vy;
+    let floor = GROUND;
+    // 블록 위에 올라서기
+    for (const o of obstacles) {
+      if (o.type !== 'block') continue;
+      const top = GROUND - o.h;
+      if (player.x + player.r*0.8 > o.x && player.x - player.r*0.8 < o.x + o.w) {
+        if (player.y + player.r <= top + Math.max(player.vy, 0) + 2 && player.vy >= 0) floor = Math.min(floor, top);
+      }
+    }
+    if (player.y + player.r >= floor) {
+      player.y = floor - player.r; player.vy = 0; player.onGround = true;
+      if (holding) jump();
+    } else player.onGround = false;
+    player.spin += player.onGround ? speed / player.r : speed / player.r * 1.5;
+
+    for (const o of obstacles) o.x -= speed;
+    obstacles = obstacles.filter(o => o.x + o.w > -s*2);
+    nextGap -= speed;
+    if (nextGap <= 0) spawn();
+
+    // 충돌
+    for (const o of obstacles) {
+      if (o.type === 'spike' && hitSpike(o)) die();
+      if (o.type === 'block') {
+        const top = GROUND - o.h;
+        const pr = player.r * 0.8;
+        if (player.x + pr > o.x && player.x - pr < o.x + o.w && player.y + pr > top + 4 && player.y - pr < GROUND) die();
+      }
+    }
+    for (const st of stars) { st.x -= speed * st.z * 0.15; if (st.x < 0) st.x += W; }
+  }
+  for (const p of particles) { p.x += p.vx - (state==='play'?speed*0.3:0); p.y += p.vy; p.vy += s*0.005; p.life--; }
+  particles = particles.filter(p => p.life > 0);
+}
+
+function die(){
+  if (state !== 'play') return;
+  state = 'over';
+  for (let i=0;i<40;i++) particles.push({ x: player.x, y: player.y, vx: (Math.random()-0.5)*S()*0.4, vy: (Math.random()-0.8)*S()*0.4, life: 50 });
+  if (score > best) { best = score; try { localStorage.setItem('tongtong_best', best); } catch(e) {} }
+}
+
+function draw(){
+  const s = S();
+  const g = ctx.createLinearGradient(0,0,0,H);
+  g.addColorStop(0, `hsl(${hue},55%,18%)`); g.addColorStop(1, `hsl(${(hue+40)%360},60%,32%)`);
+  ctx.fillStyle = g; ctx.fillRect(0,0,W,H);
+
+  ctx.fillStyle = 'rgba(255,255,255,0.7)';
+  for (const st of stars) { ctx.globalAlpha = st.z; ctx.fillRect(st.x, st.y, st.z*4*devicePixelRatio, st.z*4*devicePixelRatio); }
+  ctx.globalAlpha = 1;
+
+  // 바닥
+  ctx.fillStyle = `hsl(${(hue+40)%360},50%,14%)`;
+  ctx.fillRect(0, GROUND, W, H-GROUND);
+  ctx.strokeStyle = '#7ff0ff'; ctx.lineWidth = 3*devicePixelRatio;
+  ctx.beginPath(); ctx.moveTo(0, GROUND); ctx.lineTo(W, GROUND); ctx.stroke();
+  ctx.strokeStyle = 'rgba(127,240,255,0.15)'; ctx.lineWidth = 2*devicePixelRatio;
+  const off = dist % (s*2);
+  for (let x = -off; x < W; x += s*2) { ctx.beginPath(); ctx.moveTo(x, GROUND); ctx.lineTo(x - s, H); ctx.stroke(); }
+
+  // 장애물
+  for (const o of obstacles) {
+    if (o.type === 'spike') {
+      ctx.fillStyle = '#ff4f7b'; ctx.strokeStyle = '#ffd0dc'; ctx.lineWidth = 2*devicePixelRatio;
+      ctx.beginPath(); ctx.moveTo(o.x, GROUND); ctx.lineTo(o.x + o.w/2, GROUND - o.h); ctx.lineTo(o.x + o.w, GROUND); ctx.closePath();
+      ctx.fill(); ctx.stroke();
+    } else {
+      ctx.fillStyle = '#3a2a6e'; ctx.strokeStyle = '#b89cff'; ctx.lineWidth = 3*devicePixelRatio;
+      ctx.fillRect(o.x, GROUND - o.h, o.w, o.h); ctx.strokeRect(o.x, GROUND - o.h, o.w, o.h);
+    }
+  }
+
+  // 플레이어 (둥근 캐릭터)
+  if (state !== 'over') {
+    ctx.save(); ctx.translate(player.x, player.y);
+    ctx.fillStyle = '#ffd23f';
+    ctx.beginPath(); ctx.arc(0,0,player.r,0,Math.PI*2); ctx.fill();
+    ctx.strokeStyle = '#ff9f1c'; ctx.lineWidth = 3*devicePixelRatio; ctx.stroke();
+    ctx.rotate(player.spin * 0.15);
+    ctx.fillStyle = '#2b1d4a';
+    ctx.beginPath(); ctx.arc(player.r*0.3, -player.r*0.2, player.r*0.14, 0, Math.PI*2); ctx.fill();
+    ctx.beginPath(); ctx.arc(-player.r*0.15, -player.r*0.2, player.r*0.14, 0, Math.PI*2); ctx.fill();
+    ctx.lineWidth = 2.5*devicePixelRatio; ctx.strokeStyle = '#2b1d4a';
+    ctx.beginPath(); ctx.arc(player.r*0.08, player.r*0.1, player.r*0.3, 0.2, Math.PI-0.2); ctx.stroke();
+    ctx.restore();
+  }
+  for (const p of particles) { ctx.globalAlpha = Math.max(p.life/50,0); ctx.fillStyle = '#ffd23f'; ctx.fillRect(p.x, p.y, s*0.12, s*0.12); }
+  ctx.globalAlpha = 1;
+
+  // 글자
+  ctx.fillStyle = '#fff'; ctx.textAlign = 'left';
+  ctx.font = `bold ${s*0.45}px sans-serif`;
+  ctx.fillText(`점수 ${score}`, s*0.4, s*0.8);
+  ctx.font = `${s*0.3}px sans-serif`;
+  ctx.fillText(`최고 ${best}`, s*0.4, s*1.25);
+
+  ctx.textAlign = 'center';
+  if (state === 'ready') {
+    ctx.font = `bold ${s*0.9}px sans-serif`; ctx.fillText('통통 러너', W/2, H*0.35);
+    ctx.font = `${s*0.4}px sans-serif`; ctx.fillText('화면을 누르거나 스페이스바로 점프!', W/2, H*0.35 + s*0.9);
+    ctx.fillText('꾹 누르고 있으면 계속 점프해요', W/2, H*0.35 + s*1.5);
+  } else if (state === 'over') {
+    ctx.font = `bold ${s*0.8}px sans-serif`; ctx.fillText('앗, 부딪혔어요!', W/2, H*0.35);
+    ctx.font = `${s*0.45}px sans-serif`; ctx.fillText(`이번 점수: ${score}`, W/2, H*0.35 + s*0.9);
+    ctx.fillText('눌러서 다시 시작', W/2, H*0.35 + s*1.6);
+  }
+}
+
+function loop(){ update(); draw(); requestAnimationFrame(loop); }
+loop();
+</script>
+</body>
+</html>
