@@ -2,207 +2,463 @@
 <html lang="ko">
 <head>
 <meta charset="UTF-8">
-<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
-<title>통통 러너</title>
+<meta name="viewport" content="width=device-width,initial-scale=1,user-scalable=no">
+<title>Neon Dash</title>
 <style>
-  html, body { margin:0; padding:0; height:100%; background:#1b1035; overflow:hidden;
-    font-family: -apple-system, "Apple SD Gothic Neo", "Malgun Gothic", sans-serif; touch-action: manipulation; }
-  canvas { display:block; width:100vw; height:100vh; }
+  html,body{margin:0;height:100%;background:#000;overflow:hidden;touch-action:none;user-select:none;-webkit-user-select:none}
+  canvas{display:block;width:100vw;height:100vh;cursor:pointer}
 </style>
 </head>
 <body>
 <canvas id="c"></canvas>
 <script>
-const cv = document.getElementById('c');
-const ctx = cv.getContext('2d');
-let W, H, GROUND;
-function resize(){
-  W = cv.width = window.innerWidth * devicePixelRatio;
-  H = cv.height = window.innerHeight * devicePixelRatio;
-  GROUND = H * 0.78;
+"use strict";
+// ================== 캔버스 ==================
+const cv = document.getElementById('c'), ctx = cv.getContext('2d');
+let W, H, T, GY, DPR;
+function resize() {
+  DPR = Math.min(2, window.devicePixelRatio || 1);
+  W = innerWidth; H = innerHeight;
+  cv.width = W * DPR; cv.height = H * DPR;
+  ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+  T = Math.min(H / 9, W / 14);      // 타일 크기(px)
+  GY = H - T * 2.2;                 // 바닥 화면 y
 }
-window.addEventListener('resize', resize); resize();
+addEventListener('resize', resize); resize();
 
-const S = () => Math.min(W, H) / 14; // 기본 크기 단위
-let state = 'ready'; // ready, play, over
-let player, obstacles, particles, stars, speed, dist, score, best = 0, holding = false, nextGap, hue;
+// ================== 물리 상수 (단위: 타일) ==================
+const SPEED = 8.6, GRAV = 84, JUMP = 18.8, PAD = 27.5, ORB = 19.5;
 
-try { best = +localStorage.getItem('tongtong_best') || 0; } catch(e) {}
+// ================== 레벨 ==================
+const objs = [];
+const B = (x, y, w, h) => objs.push({ t: 'b', x, y, w, h });             // 블록
+const S = (x, n = 1, y = 0) => { for (let i = 0; i < n; i++) objs.push({ t: 's', x: x + i, y }); }; // 가시
+const P = (x, y = 0) => objs.push({ t: 'p', x, y });                    // 점프 패드
+const O = (x, y) => objs.push({ t: 'o', x, y, used: false });           // 점프 오브(중심 좌표)
 
-function reset(){
-  const s = S();
-  player = { x: W*0.2, y: GROUND - s*0.5, r: s*0.5, vy: 0, onGround: true, spin: 0 };
-  obstacles = []; particles = [];
-  speed = W / 160; dist = 0; score = 0; nextGap = W * 0.6; hue = 270;
-  stars = Array.from({length: 40}, () => ({ x: Math.random()*W, y: Math.random()*GROUND*0.9, z: Math.random()*0.8+0.2 }));
+// 1구간: 기본 가시
+S(16); S(26); S(34, 2); S(44); S(52, 2);
+// 2구간: 블록 위 달리기
+B(60, 0, 6, 1); S(66, 2);
+// 3구간: 계단
+B(76, 0, 4, 1); B(80, 0, 4, 2); B(84, 0, 4, 3); S(95);
+// 4구간: 점프 패드
+P(102); S(103, 2); B(105, 0, 8, 3); S(119, 2);
+// 5구간: 징검다리
+S(126, 2); B(128, 0, 2, 1); S(130, 2); B(132, 0, 2, 1); S(134, 2); B(136, 0, 3, 2);
+// 6구간: 오브
+S(146, 4); O(148, 2.2);
+// 7구간: 블록 위 가시
+B(156, 0, 10, 1); S(161, 1, 1); S(166, 2);
+// 8구간: 피날레
+S(176); S(182, 2); S(189);
+P(196); S(197, 2); B(199, 0, 6, 4);
+const END = 214;
+objs.sort((a, b) => a.x - b.x);
+
+// ================== 상태 ==================
+let state = 'menu';           // menu | play | dead | win | pause
+let player, camY = 0, camX = 0, deadT = 0, time = 0, flash = 0, shake = 0;
+const store = {
+  get(k) { try { return localStorage.getItem(k); } catch (e) { return null; } },
+  set(k, v) { try { localStorage.setItem(k, v); } catch (e) {} }
+};
+let attempts = 1, best = +(store.get('neonDashBest') || 0);
+let particles = [], trail = [];
+let held = false, buf = 0;
+
+function reset() {
+  player = { x: 0, y: 0, vy: 0, g: true, rot: 0 };
+  for (const o of objs) if (o.t === 'o') o.used = false;
+  particles = []; trail = []; camY = 0; buf = 0;
 }
 reset();
 
-function jump(){
-  if (state === 'ready') { state = 'play'; }
-  if (state === 'over') { reset(); state = 'play'; return; }
-  if (player.onGround) {
-    player.vy = -S() * 0.42;
-    player.onGround = false;
-    for (let i=0;i<8;i++) particles.push({ x: player.x, y: player.y + player.r, vx: (Math.random()-0.5)*S()*0.1, vy: -Math.random()*S()*0.08, life: 25 });
-  }
-}
-function press(e){ e.preventDefault(); holding = true; jump(); }
-function release(){ holding = false; }
-window.addEventListener('keydown', e => { if (e.code==='Space'||e.code==='ArrowUp'||e.code==='Enter') { if(!e.repeat) press(e); else holding = true; } });
-window.addEventListener('keyup', release);
-cv.addEventListener('pointerdown', press);
-window.addEventListener('pointerup', release);
-
-function spawn(){
-  const s = S();
-  const r = Math.random();
-  const level = Math.min(score / 300, 1);
-  if (r < 0.45) {
-    const n = 1 + Math.floor(Math.random() * (1 + level*2));
-    for (let i=0;i<n;i++) obstacles.push({ type:'spike', x: W + i*s*0.9, w: s*0.9, h: s*0.9 });
-  } else if (r < 0.75) {
-    const h = s * (0.8 + Math.random()*0.8);
-    obstacles.push({ type:'block', x: W, w: s*1.1, h });
-  } else {
-    obstacles.push({ type:'block', x: W, w: s*2.2, h: s*0.9 });
-    obstacles.push({ type:'spike', x: W + s*2.2 + s*1.6, w: s*0.9, h: s*0.9 });
-  }
-  nextGap = W * (0.35 + Math.random()*0.35) * (1 - level*0.3) + speed*20;
+function startGame() {
+  attempts = 1; reset(); state = 'play'; startMusic();
 }
 
-function hitSpike(o){
-  // 삼각형을 단순화한 판정: 아래쪽 넓고 위쪽 좁게
-  const px = player.x, py = player.y, pr = player.r*0.75;
-  const cx = o.x + o.w/2;
-  const topY = GROUND - o.h;
-  if (px + pr < o.x || px - pr > o.x + o.w) return false;
-  if (py + pr < topY) return false;
-  const t = Math.max(0, Math.min(1, ((py + pr) - topY) / o.h));
-  const halfW = (o.w/2) * t;
-  return Math.abs(px - cx) < halfW + pr*0.6;
-}
-
-function update(){
-  const s = S();
-  if (state === 'play') {
-    speed += W * 0.0000025;
-    dist += speed; score = Math.floor(dist / s);
-    hue = (270 + score * 0.3) % 360;
-
-    player.vy += s * 0.022;
-    player.y += player.vy;
-    let floor = GROUND;
-    // 블록 위에 올라서기
-    for (const o of obstacles) {
-      if (o.type !== 'block') continue;
-      const top = GROUND - o.h;
-      if (player.x + player.r*0.8 > o.x && player.x - player.r*0.8 < o.x + o.w) {
-        if (player.y + player.r <= top + Math.max(player.vy, 0) + 2 && player.vy >= 0) floor = Math.min(floor, top);
-      }
-    }
-    if (player.y + player.r >= floor) {
-      player.y = floor - player.r; player.vy = 0; player.onGround = true;
-      if (holding) jump();
-    } else player.onGround = false;
-    player.spin += player.onGround ? speed / player.r : speed / player.r * 1.5;
-
-    for (const o of obstacles) o.x -= speed;
-    obstacles = obstacles.filter(o => o.x + o.w > -s*2);
-    nextGap -= speed;
-    if (nextGap <= 0) spawn();
-
-    // 충돌
-    for (const o of obstacles) {
-      if (o.type === 'spike' && hitSpike(o)) die();
-      if (o.type === 'block') {
-        const top = GROUND - o.h;
-        const pr = player.r * 0.8;
-        if (player.x + pr > o.x && player.x - pr < o.x + o.w && player.y + pr > top + 4 && player.y - pr < GROUND) die();
-      }
-    }
-    for (const st of stars) { st.x -= speed * st.z * 0.15; if (st.x < 0) st.x += W; }
-  }
-  for (const p of particles) { p.x += p.vx - (state==='play'?speed*0.3:0); p.y += p.vy; p.vy += s*0.005; p.life--; }
-  particles = particles.filter(p => p.life > 0);
-}
-
-function die(){
+function die() {
   if (state !== 'play') return;
-  state = 'over';
-  for (let i=0;i<40;i++) particles.push({ x: player.x, y: player.y, vx: (Math.random()-0.5)*S()*0.4, vy: (Math.random()-0.8)*S()*0.4, life: 50 });
-  if (score > best) { best = score; try { localStorage.setItem('tongtong_best', best); } catch(e) {} }
+  state = 'dead'; deadT = 1.0; flash = 1; shake = 0.35;
+  const pct = Math.min(100, player.x / END * 100);
+  if (pct > best) { best = pct; store.set('neonDashBest', best.toFixed(1)); }
+  for (let i = 0; i < 36; i++) {
+    const a = Math.random() * Math.PI * 2, s = 3 + Math.random() * 9;
+    particles.push({ x: player.x + 0.5, y: player.y + 0.5, vx: Math.cos(a) * s, vy: Math.sin(a) * s,
+      life: 0.8 + Math.random() * 0.5, size: 0.1 + Math.random() * 0.2, c: Math.random() < 0.5 ? '#ffd23f' : '#00f5ff', grav: 12 });
+  }
+  stopMusic(); sfxDie();
 }
 
-function draw(){
-  const s = S();
-  const g = ctx.createLinearGradient(0,0,0,H);
-  g.addColorStop(0, `hsl(${hue},55%,18%)`); g.addColorStop(1, `hsl(${(hue+40)%360},60%,32%)`);
-  ctx.fillStyle = g; ctx.fillRect(0,0,W,H);
+function win() {
+  state = 'win'; best = 100; store.set('neonDashBest', '100');
+  stopMusic(); sfxWin();
+  for (let i = 0; i < 120; i++) {
+    const a = -Math.PI / 2 + (Math.random() - 0.5) * 2.4, s = 6 + Math.random() * 14;
+    particles.push({ x: player.x, y: player.y + 0.5, vx: Math.cos(a) * s, vy: -Math.sin(a) * s,
+      life: 1.5 + Math.random() * 1.5, size: 0.12 + Math.random() * 0.15, c: `hsl(${Math.random() * 360},100%,60%)`, grav: 14 });
+  }
+}
 
-  ctx.fillStyle = 'rgba(255,255,255,0.7)';
-  for (const st of stars) { ctx.globalAlpha = st.z; ctx.fillRect(st.x, st.y, st.z*4*devicePixelRatio, st.z*4*devicePixelRatio); }
-  ctx.globalAlpha = 1;
+// ================== 물리 업데이트 ==================
+function step(dt) {
+  const p = player, prevY = p.y;
+  p.x += SPEED * dt;
+  if (buf > 0) buf -= dt;
 
-  // 바닥
-  ctx.fillStyle = `hsl(${(hue+40)%360},50%,14%)`;
-  ctx.fillRect(0, GROUND, W, H-GROUND);
-  ctx.strokeStyle = '#7ff0ff'; ctx.lineWidth = 3*devicePixelRatio;
-  ctx.beginPath(); ctx.moveTo(0, GROUND); ctx.lineTo(W, GROUND); ctx.stroke();
-  ctx.strokeStyle = 'rgba(127,240,255,0.15)'; ctx.lineWidth = 2*devicePixelRatio;
-  const off = dist % (s*2);
-  for (let x = -off; x < W; x += s*2) { ctx.beginPath(); ctx.moveTo(x, GROUND); ctx.lineTo(x - s, H); ctx.stroke(); }
+  if (p.g && (held || buf > 0)) { p.vy = JUMP; p.g = false; buf = 0; }
 
-  // 장애물
-  for (const o of obstacles) {
-    if (o.type === 'spike') {
-      ctx.fillStyle = '#ff4f7b'; ctx.strokeStyle = '#ffd0dc'; ctx.lineWidth = 2*devicePixelRatio;
-      ctx.beginPath(); ctx.moveTo(o.x, GROUND); ctx.lineTo(o.x + o.w/2, GROUND - o.h); ctx.lineTo(o.x + o.w, GROUND); ctx.closePath();
-      ctx.fill(); ctx.stroke();
-    } else {
-      ctx.fillStyle = '#3a2a6e'; ctx.strokeStyle = '#b89cff'; ctx.lineWidth = 3*devicePixelRatio;
-      ctx.fillRect(o.x, GROUND - o.h, o.w, o.h); ctx.strokeRect(o.x, GROUND - o.h, o.w, o.h);
+  p.vy -= GRAV * dt;
+  if (p.vy < -40) p.vy = -40;
+  p.y += p.vy * dt;
+
+  let landed = false;
+  if (p.y <= 0) { p.y = 0; p.vy = 0; landed = true; }
+
+  const L = p.x + 0.08, R = p.x + 0.92;
+  let padHit = false;
+  for (const o of objs) {
+    if (o.x > p.x + 2) break;
+    if (o.t === 'b') {
+      if (o.x + o.w < p.x - 1) continue;
+      if (R > o.x && L < o.x + o.w && p.y + 0.92 > o.y && p.y < o.y + o.h) {
+        const top = o.y + o.h;
+        if (p.vy <= 0 && prevY >= top - 0.3) { p.y = top; p.vy = 0; landed = true; }
+        else { die(); return; }
+      }
+    } else if (o.x < p.x - 2) {
+      continue;
+    } else if (o.t === 's') {
+      if (R > o.x + 0.3 && L < o.x + 0.7 && p.y < o.y + 0.6 && p.y + 0.85 > o.y) { die(); return; }
+    } else if (o.t === 'p') {
+      if (R > o.x + 0.05 && L < o.x + 0.95 && p.y < o.y + 0.3 && p.y + 1 > o.y) padHit = true;
+    } else if (o.t === 'o') {
+      const dx = p.x + 0.5 - o.x, dy = p.y + 0.5 - o.y;
+      if (!o.used && buf > 0 && dx * dx + dy * dy < 1.1) {
+        p.vy = ORB; buf = 0; o.used = true; landed = false; sfxOrb();
+        for (let i = 0; i < 14; i++) {
+          const a = Math.random() * Math.PI * 2;
+          particles.push({ x: o.x, y: o.y, vx: Math.cos(a) * 5, vy: Math.sin(a) * 5, life: 0.4, size: 0.1, c: '#ffd23f', grav: 0 });
+        }
+      }
     }
   }
-
-  // 플레이어 (둥근 캐릭터)
-  if (state !== 'over') {
-    ctx.save(); ctx.translate(player.x, player.y);
-    ctx.fillStyle = '#ffd23f';
-    ctx.beginPath(); ctx.arc(0,0,player.r,0,Math.PI*2); ctx.fill();
-    ctx.strokeStyle = '#ff9f1c'; ctx.lineWidth = 3*devicePixelRatio; ctx.stroke();
-    ctx.rotate(player.spin * 0.15);
-    ctx.fillStyle = '#2b1d4a';
-    ctx.beginPath(); ctx.arc(player.r*0.3, -player.r*0.2, player.r*0.14, 0, Math.PI*2); ctx.fill();
-    ctx.beginPath(); ctx.arc(-player.r*0.15, -player.r*0.2, player.r*0.14, 0, Math.PI*2); ctx.fill();
-    ctx.lineWidth = 2.5*devicePixelRatio; ctx.strokeStyle = '#2b1d4a';
-    ctx.beginPath(); ctx.arc(player.r*0.08, player.r*0.1, player.r*0.3, 0.2, Math.PI-0.2); ctx.stroke();
-    ctx.restore();
+  if (padHit && p.vy < PAD * 0.9) {
+    p.vy = PAD; landed = false; sfxPad();
   }
-  for (const p of particles) { ctx.globalAlpha = Math.max(p.life/50,0); ctx.fillStyle = '#ffd23f'; ctx.fillRect(p.x, p.y, s*0.12, s*0.12); }
-  ctx.globalAlpha = 1;
+  p.g = landed;
 
-  // 글자
-  ctx.fillStyle = '#fff'; ctx.textAlign = 'left';
-  ctx.font = `bold ${s*0.45}px sans-serif`;
-  ctx.fillText(`점수 ${score}`, s*0.4, s*0.8);
-  ctx.font = `${s*0.3}px sans-serif`;
-  ctx.fillText(`최고 ${best}`, s*0.4, s*1.25);
+  if (!p.g) p.rot += 7.0 * dt;
+  else {
+    const q = Math.PI / 2, tgt = Math.round(p.rot / q) * q;
+    p.rot += (tgt - p.rot) * Math.min(1, dt * 30);
+  }
 
-  ctx.textAlign = 'center';
-  if (state === 'ready') {
-    ctx.font = `bold ${s*0.9}px sans-serif`; ctx.fillText('통통 러너', W/2, H*0.35);
-    ctx.font = `${s*0.4}px sans-serif`; ctx.fillText('화면을 누르거나 스페이스바로 점프!', W/2, H*0.35 + s*0.9);
-    ctx.fillText('꾹 누르고 있으면 계속 점프해요', W/2, H*0.35 + s*1.5);
-  } else if (state === 'over') {
-    ctx.font = `bold ${s*0.8}px sans-serif`; ctx.fillText('앗, 부딪혔어요!', W/2, H*0.35);
-    ctx.font = `${s*0.45}px sans-serif`; ctx.fillText(`이번 점수: ${score}`, W/2, H*0.35 + s*0.9);
-    ctx.fillText('눌러서 다시 시작', W/2, H*0.35 + s*1.6);
+  if (p.x >= END) win();
+}
+
+// ================== 입력 ==================
+function press() {
+  audioInit();
+  if (state === 'menu' || state === 'win') { held = true; startGame(); return; }
+  if (state === 'pause') { togglePause(); return; }
+  held = true; buf = 0.12;
+}
+function release() { held = false; }
+function togglePause() {
+  if (state === 'play') { state = 'pause'; if (AC) AC.suspend(); }
+  else if (state === 'pause') { state = 'play'; if (AC) AC.resume(); }
+}
+addEventListener('keydown', e => {
+  if (['Space', 'ArrowUp', 'KeyW'].includes(e.code)) {
+    e.preventDefault();
+    if (!e.repeat) press(); else held = true;
+  } else if (e.code === 'Escape' || e.code === 'KeyP') togglePause();
+  else if (e.code === 'KeyM') { muted = !muted; if (master) master.gain.value = muted ? 0 : 0.3; }
+  else if (e.code === 'KeyR' && (state === 'play' || state === 'pause' || state === 'dead')) {
+    if (AC && AC.state === 'suspended') AC.resume();
+    attempts++; reset(); state = 'play'; startMusic();
+  }
+});
+addEventListener('keyup', e => { if (['Space', 'ArrowUp', 'KeyW'].includes(e.code)) release(); });
+cv.addEventListener('mousedown', e => { if (e.button === 0) press(); });
+addEventListener('mouseup', release);
+cv.addEventListener('touchstart', e => { e.preventDefault(); press(); }, { passive: false });
+cv.addEventListener('touchend', e => { e.preventDefault(); release(); }, { passive: false });
+addEventListener('blur', () => { held = false; if (state === 'play') togglePause(); });
+
+// ================== 오디오 (WebAudio 신스) ==================
+let AC = null, master, noiseBuf, muted = false, musicOn = false, nextT = 0, stepI = 0;
+const BPM = 128;
+const ROOTS = [45, 41, 48, 43];                         // A F C G
+const CHORDS = [[57, 60, 64], [53, 57, 60], [55, 60, 64], [55, 59, 62]];
+const mf = m => 440 * Math.pow(2, (m - 69) / 12);
+
+function audioInit() {
+  if (AC) { if (AC.state === 'suspended' && state !== 'pause') AC.resume(); return; }
+  try {
+    AC = new (window.AudioContext || window.webkitAudioContext)();
+    master = AC.createGain(); master.gain.value = muted ? 0 : 0.3; master.connect(AC.destination);
+    noiseBuf = AC.createBuffer(1, AC.sampleRate * 0.5, AC.sampleRate);
+    const d = noiseBuf.getChannelData(0);
+    for (let i = 0; i < d.length; i++) d[i] = Math.random() * 2 - 1;
+    setInterval(schedule, 25);
+  } catch (e) { AC = null; }
+}
+function tone(f, t, dur, type, vol) {
+  const o = AC.createOscillator(), g = AC.createGain();
+  o.type = type; o.frequency.setValueAtTime(f, t);
+  g.gain.setValueAtTime(vol, t); g.gain.exponentialRampToValueAtTime(0.0005, t + dur);
+  o.connect(g); g.connect(master); o.start(t); o.stop(t + dur + 0.02);
+}
+function kick(t) {
+  const o = AC.createOscillator(), g = AC.createGain();
+  o.frequency.setValueAtTime(160, t); o.frequency.exponentialRampToValueAtTime(40, t + 0.12);
+  g.gain.setValueAtTime(0.9, t); g.gain.exponentialRampToValueAtTime(0.001, t + 0.22);
+  o.connect(g); g.connect(master); o.start(t); o.stop(t + 0.25);
+}
+function noise(t, dur, vol, hp) {
+  const s = AC.createBufferSource(), f = AC.createBiquadFilter(), g = AC.createGain();
+  s.buffer = noiseBuf; f.type = 'highpass'; f.frequency.value = hp;
+  g.gain.setValueAtTime(vol, t); g.gain.exponentialRampToValueAtTime(0.001, t + dur);
+  s.connect(f); f.connect(g); g.connect(master); s.start(t); s.stop(t + dur + 0.02);
+}
+function schedule() {
+  if (!musicOn || !AC) return;
+  while (nextT < AC.currentTime + 0.12) {
+    const s = stepI % 16, bar = Math.floor(stepI / 16) % 4;
+    if (s % 4 === 0) kick(nextT);
+    if (s % 4 === 2) noise(nextT, 0.05, 0.25, 7000);
+    if (s === 4 || s === 12) noise(nextT, 0.15, 0.35, 1500);
+    if (s % 2 === 0) tone(mf(ROOTS[bar] + (s % 4 === 2 ? 12 : 0)), nextT, 0.16, 'sawtooth', 0.12);
+    const ch = CHORDS[bar];
+    tone(mf(ch[(s * 2 + (s >> 2)) % 3] + 12), nextT, 0.1, 'square', 0.045);
+    nextT += 60 / BPM / 4; stepI++;
+  }
+}
+function startMusic() { if (!AC) return; musicOn = true; stepI = 0; nextT = AC.currentTime + 0.05; }
+function stopMusic() { musicOn = false; }
+function sfxDie() { if (!AC) return; const t = AC.currentTime; noise(t, 0.5, 0.8, 200); tone(220, t, 0.3, 'sawtooth', 0.2); tone(110, t + 0.05, 0.4, 'sawtooth', 0.2); }
+function sfxOrb() { if (!AC) return; const t = AC.currentTime; tone(880, t, 0.15, 'triangle', 0.25); tone(1320, t + 0.04, 0.15, 'triangle', 0.2); }
+function sfxPad() { if (!AC) return; const t = AC.currentTime; const o = AC.createOscillator(), g = AC.createGain(); o.type = 'square'; o.frequency.setValueAtTime(300, t); o.frequency.exponentialRampToValueAtTime(1200, t + 0.15); g.gain.setValueAtTime(0.12, t); g.gain.exponentialRampToValueAtTime(0.001, t + 0.18); o.connect(g); g.connect(master); o.start(t); o.stop(t + 0.2); }
+function sfxWin() { if (!AC) return; const t = AC.currentTime; [60, 64, 67, 72, 76, 79, 84].forEach((m, i) => tone(mf(m + 12), t + i * 0.08, 0.5, 'square', 0.08)); }
+
+// ================== 렌더링 ==================
+const sx = x => (x - camX) * T;
+const sy = y => GY - (y - camY) * T;
+
+function hueNow() { return (200 + (player ? player.x : 0) * 0.9) % 360; }
+
+function drawBg(h) {
+  const g = ctx.createLinearGradient(0, 0, 0, H);
+  g.addColorStop(0, `hsl(${h},70%,18%)`); g.addColorStop(1, `hsl(${(h + 40) % 360},80%,8%)`);
+  ctx.fillStyle = g; ctx.fillRect(0, 0, W, H);
+  // 패럴랙스 사각형
+  ctx.strokeStyle = `hsla(${h},90%,70%,0.08)`; ctx.lineWidth = 2;
+  const size = T * 3, off = (camX * T * 0.15) % (size * 2);
+  for (let i = -1; i < W / size + 3; i++) {
+    for (let j = 0; j < 4; j++) {
+      const x = i * size * 2 - off + (j % 2) * size, y = j * size * 0.9 + 20 + camY * T * 0.1;
+      ctx.strokeRect(x, y, size * 0.9, size * 0.9);
+    }
   }
 }
 
-function loop(){ update(); draw(); requestAnimationFrame(loop); }
-loop();
+function drawGround(h) {
+  const y = sy(0);
+  const g = ctx.createLinearGradient(0, y, 0, H);
+  g.addColorStop(0, `hsl(${h},70%,22%)`); g.addColorStop(1, `hsl(${h},70%,6%)`);
+  ctx.fillStyle = g; ctx.fillRect(0, y, W, H - y);
+  ctx.strokeStyle = `hsla(${h},100%,80%,0.15)`; ctx.lineWidth = 1;
+  const off = (camX * T) % (T * 2);
+  for (let x = -off; x < W; x += T * 2) { ctx.beginPath(); ctx.moveTo(x, y); ctx.lineTo(x, H); ctx.stroke(); }
+  ctx.save(); ctx.shadowColor = `hsl(${h},100%,70%)`; ctx.shadowBlur = 12;
+  ctx.strokeStyle = '#fff'; ctx.lineWidth = 2;
+  ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(W, y); ctx.stroke(); ctx.restore();
+}
+
+function drawObjects(h) {
+  for (const o of objs) {
+    const X = sx(o.x);
+    const w = (o.w || 1) * T;
+    if (X + w < -T || X > W + T) continue;
+    if (o.t === 'b') {
+      const Y = sy(o.y + o.h), hh = o.h * T;
+      ctx.fillStyle = `hsla(${h},60%,8%,0.92)`; ctx.fillRect(X, Y, w, hh);
+      ctx.strokeStyle = `hsla(${h},100%,75%,0.25)`; ctx.lineWidth = 1;
+      for (let i = 0; i < o.w; i++) for (let j = 0; j < o.h; j++)
+        ctx.strokeRect(X + i * T + T * 0.18, Y + j * T + T * 0.18, T * 0.64, T * 0.64);
+      ctx.strokeStyle = `hsl(${h},100%,80%)`; ctx.lineWidth = 2.5; ctx.strokeRect(X, Y, w, hh);
+    } else if (o.t === 's') {
+      const by = sy(o.y);
+      ctx.beginPath(); ctx.moveTo(X + T * 0.06, by); ctx.lineTo(X + T * 0.5, by - T * 0.92); ctx.lineTo(X + T * 0.94, by); ctx.closePath();
+      ctx.fillStyle = '#0a0a14'; ctx.fill();
+      ctx.strokeStyle = '#fff'; ctx.lineWidth = 2; ctx.stroke();
+      ctx.beginPath(); ctx.moveTo(X + T * 0.32, by); ctx.lineTo(X + T * 0.5, by - T * 0.45); ctx.lineTo(X + T * 0.68, by); ctx.closePath();
+      ctx.fillStyle = `hsla(${h},100%,60%,0.5)`; ctx.fill();
+    } else if (o.t === 'p') {
+      const by = sy(o.y);
+      ctx.save(); ctx.shadowColor = '#ffd23f'; ctx.shadowBlur = 16;
+      ctx.fillStyle = '#ffd23f';
+      ctx.beginPath(); ctx.ellipse(X + T / 2, by, T * 0.42, T * 0.2, 0, Math.PI, 0); ctx.fill();
+      ctx.restore();
+      const a = 0.4 + 0.3 * Math.sin(time * 8);
+      ctx.fillStyle = `rgba(255,210,63,${a})`;
+      for (let i = 0; i < 3; i++) ctx.fillRect(X + T * (0.25 + i * 0.22), by - T * (0.4 + ((time * 2 + i * 0.3) % 1) * 0.8), T * 0.06, T * 0.06);
+    } else if (o.t === 'o') {
+      const cx = sx(o.x), cy = sy(o.y), r = T * 0.34;
+      ctx.save(); ctx.shadowColor = '#ffd23f'; ctx.shadowBlur = o.used ? 0 : 20;
+      ctx.fillStyle = o.used ? 'rgba(255,210,63,0.3)' : '#ffd23f';
+      ctx.beginPath(); ctx.arc(cx, cy, r, 0, Math.PI * 2); ctx.fill(); ctx.restore();
+      if (!o.used) {
+        const k = (time * 1.5) % 1;
+        ctx.strokeStyle = `rgba(255,255,255,${1 - k})`; ctx.lineWidth = 2;
+        ctx.beginPath(); ctx.arc(cx, cy, r + k * T * 0.5, 0, Math.PI * 2); ctx.stroke();
+      }
+    }
+  }
+  // 결승선
+  const fx = sx(END);
+  if (fx < W + T) {
+    ctx.save(); ctx.shadowColor = '#fff'; ctx.shadowBlur = 25;
+    ctx.fillStyle = 'rgba(255,255,255,0.9)'; ctx.fillRect(fx, 0, 4, sy(0)); ctx.restore();
+    const g = ctx.createLinearGradient(fx, 0, fx + T * 4, 0);
+    g.addColorStop(0, 'rgba(255,255,255,0.35)'); g.addColorStop(1, 'rgba(255,255,255,0)');
+    ctx.fillStyle = g; ctx.fillRect(fx, 0, T * 4, sy(0));
+  }
+}
+
+function drawPlayer() {
+  const p = player;
+  // 트레일
+  for (let i = 0; i < trail.length; i++) {
+    const t = trail[i], a = i / trail.length;
+    ctx.fillStyle = `rgba(0,245,255,${a * 0.35})`;
+    const s = T * 0.5 * a;
+    ctx.fillRect(sx(t.x + 0.5) - s / 2, sy(t.y + 0.5) - s / 2, s, s);
+  }
+  if (state === 'dead') return;
+  const cx = sx(p.x + 0.5), cy = sy(p.y + 0.5), s = T;
+  ctx.save(); ctx.translate(cx, cy); ctx.rotate(p.rot);
+  ctx.shadowColor = '#00f5ff'; ctx.shadowBlur = 18;
+  ctx.fillStyle = '#ffd23f'; ctx.fillRect(-s / 2, -s / 2, s, s);
+  ctx.shadowBlur = 0;
+  ctx.lineWidth = 3; ctx.strokeStyle = '#111'; ctx.strokeRect(-s / 2 + 1.5, -s / 2 + 1.5, s - 3, s - 3);
+  ctx.fillStyle = '#00e5ff'; ctx.fillRect(-s * 0.3, -s * 0.3, s * 0.6, s * 0.6);
+  ctx.strokeRect(-s * 0.3, -s * 0.3, s * 0.6, s * 0.6);
+  ctx.fillStyle = '#111';
+  ctx.fillRect(-s * 0.18, -s * 0.12, s * 0.1, s * 0.12);
+  ctx.fillRect(s * 0.08, -s * 0.12, s * 0.1, s * 0.12);
+  ctx.fillRect(-s * 0.15, s * 0.08, s * 0.3, s * 0.06);
+  ctx.restore();
+}
+
+function drawParticles() {
+  for (const q of particles) {
+    ctx.globalAlpha = Math.max(0, Math.min(1, q.life));
+    ctx.fillStyle = q.c;
+    const s = q.size * T;
+    ctx.fillRect(sx(q.x) - s / 2, sy(q.y) - s / 2, s, s);
+  }
+  ctx.globalAlpha = 1;
+}
+
+function text(str, x, y, size, color = '#fff', align = 'center', glow) {
+  ctx.font = `900 ${size}px "Segoe UI", "Malgun Gothic", sans-serif`;
+  ctx.textAlign = align; ctx.textBaseline = 'middle';
+  if (glow) { ctx.shadowColor = glow; ctx.shadowBlur = 20; }
+  ctx.lineWidth = Math.max(3, size / 8); ctx.strokeStyle = 'rgba(0,0,0,0.75)'; ctx.strokeText(str, x, y);
+  ctx.fillStyle = color; ctx.fillText(str, x, y);
+  ctx.shadowBlur = 0;
+}
+
+function drawHUD() {
+  const pct = Math.min(100, Math.max(0, player.x / END * 100));
+  const bw = Math.min(W * 0.45, 420), bx = (W - bw) / 2, by = 18;
+  ctx.fillStyle = 'rgba(0,0,0,0.45)'; ctx.fillRect(bx, by, bw, 12);
+  ctx.fillStyle = '#7CFF6B'; ctx.fillRect(bx, by, bw * pct / 100, 12);
+  if (best > 0) { ctx.fillStyle = '#fff'; ctx.fillRect(bx + bw * Math.min(best, 100) / 100 - 1, by - 3, 2, 18); }
+  ctx.strokeStyle = '#fff'; ctx.lineWidth = 2; ctx.strokeRect(bx, by, bw, 12);
+  text(pct.toFixed(0) + '%', bx + bw + 30, by + 6, 18);
+  text('최고 ' + best.toFixed(0) + '%', 16, 24, 15, '#cfe', 'left');
+  text(muted ? '🔇 M' : '🔊 M', W - 16, 24, 15, '#cfe', 'right');
+}
+
+function draw() {
+  const h = hueNow();
+  ctx.save();
+  if (shake > 0) ctx.translate((Math.random() - 0.5) * shake * 30, (Math.random() - 0.5) * shake * 30);
+  drawBg(h);
+  // 월드 안에 시도 횟수 표시
+  if (state !== 'menu') text('시도 ' + attempts, sx(3), sy(4), Math.round(T * 0.7), '#fff');
+  drawObjects(h);
+  drawGround(h);
+  if (state !== 'menu') drawPlayer();
+  drawParticles();
+  ctx.restore();
+
+  if (flash > 0) { ctx.fillStyle = `rgba(255,255,255,${flash * 0.5})`; ctx.fillRect(0, 0, W, H); }
+
+  if (state !== 'menu') drawHUD();
+
+  if (state === 'menu') {
+    ctx.fillStyle = 'rgba(0,0,0,0.45)'; ctx.fillRect(0, 0, W, H);
+    const ts = Math.min(W / 7, 110);
+    text('NEON DASH', W / 2, H * 0.3 + Math.sin(time * 2) * 6, ts, '#ffd23f', 'center', '#00f5ff');
+    text('스페이스 · 클릭 · 탭 = 점프 (누르고 있으면 연속 점프)', W / 2, H * 0.47, Math.min(22, W / 26), '#e0f7ff');
+    text('노란 패드: 자동 대점프   ·   노란 오브: 닿았을 때 점프', W / 2, H * 0.47 + 34, Math.min(18, W / 30), '#ffe9a0');
+    text('P/ESC 일시정지 · R 재시작 · M 소리', W / 2, H * 0.47 + 64, Math.min(16, W / 34), '#aac');
+    if (Math.sin(time * 5) > -0.3) text('▶ 누르면 시작', W / 2, H * 0.7, Math.min(34, W / 16), '#7CFF6B', 'center', '#7CFF6B');
+    if (best > 0) text('최고 기록 ' + best.toFixed(0) + '%', W / 2, H * 0.7 + 48, 18, '#fff');
+  } else if (state === 'pause') {
+    ctx.fillStyle = 'rgba(0,0,0,0.5)'; ctx.fillRect(0, 0, W, H);
+    text('일시정지', W / 2, H * 0.42, 56, '#fff', 'center', '#00f5ff');
+    text('클릭 또는 P / ESC 로 계속', W / 2, H * 0.55, 20, '#cde');
+  } else if (state === 'win') {
+    ctx.fillStyle = 'rgba(0,0,0,0.35)'; ctx.fillRect(0, 0, W, H);
+    text('레벨 클리어!', W / 2, H * 0.35, Math.min(W / 8, 80), '#7CFF6B', 'center', '#7CFF6B');
+    text('시도 횟수: ' + attempts, W / 2, H * 0.5, 28, '#fff');
+    if (Math.sin(time * 5) > -0.3) text('누르면 다시 시작', W / 2, H * 0.62, 24, '#ffd23f');
+  }
+}
+
+// ================== 메인 루프 ==================
+let last = performance.now(), acc = 0;
+function frame(now) {
+  const dt = Math.min(0.05, (now - last) / 1000); last = now;
+  time += dt;
+  if (state === 'play') {
+    acc += dt;
+    const hstep = 1 / 240;
+    while (acc >= hstep) { step(hstep); acc -= hstep; if (state !== 'play') break; }
+    trail.push({ x: player.x, y: player.y });
+    if (trail.length > 14) trail.shift();
+  } else acc = 0;
+
+  if (state === 'dead') {
+    deadT -= dt;
+    if (deadT <= 0) { attempts++; reset(); state = 'play'; startMusic(); }
+  }
+  if (state === 'menu') { player.x = (time * 4) % 40 - 6; }
+
+  for (const q of particles) {
+    if (state === 'pause') break;
+    q.x += q.vx * dt; q.y += q.vy * dt; q.vy -= q.grav * dt; q.vx *= 0.98; q.life -= dt;
+  }
+  particles = particles.filter(q => q.life > 0);
+  flash = Math.max(0, flash - dt * 3);
+  shake = Math.max(0, shake - dt);
+
+  // 카메라
+  camX = player.x - (W * 0.28) / T;
+  const ty = Math.max(0, player.y - 3);
+  camY += (ty - camY) * Math.min(1, dt * 5);
+
+  draw();
+  requestAnimationFrame(frame);
+}
+requestAnimationFrame(frame);
 </script>
 </body>
 </html>
